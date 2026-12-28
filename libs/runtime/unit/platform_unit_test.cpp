@@ -3013,12 +3013,19 @@ TEST_CASE("hash_of_file", "[platform]")
 // Memory Manager Unit Tests
 // ──────────────────────────────────────────────────────────────────────
 
+static uint32_t
+_memory_manager_per_cpu_test_block_count(uint32_t minimum)
+{
+    uint32_t per_cpu_threshold = ebpf_get_cpu_count() * 16;
+    return (minimum > per_cpu_threshold) ? minimum : per_cpu_threshold;
+}
+
 TEST_CASE("memory_manager_single_cpu_alloc_free", "[platform]")
 {
     _test_helper test_helper;
     test_helper.initialize();
 
-    const uint32_t N = 100;
+    const uint32_t N = _memory_manager_per_cpu_test_block_count(100);
     const size_t S = 64;
     ebpf_memory_manager_t* mgr = nullptr;
     REQUIRE(ebpf_memory_manager_initialize(&mgr, N, S) == EBPF_SUCCESS);
@@ -3070,7 +3077,7 @@ TEST_CASE("memory_manager_cross_cpu_free", "[platform]")
         return;
     }
 
-    const uint32_t N = 100;
+    const uint32_t N = _memory_manager_per_cpu_test_block_count(100);
     const size_t S = 64;
     ebpf_memory_manager_t* mgr = nullptr;
     REQUIRE(ebpf_memory_manager_initialize(&mgr, N, S) == EBPF_SUCCESS);
@@ -3107,7 +3114,7 @@ TEST_CASE("memory_manager_alloc_alloc_free_loop", "[platform]")
     _test_helper test_helper;
     test_helper.initialize();
 
-    const uint32_t N = 100;
+    const uint32_t N = _memory_manager_per_cpu_test_block_count(100);
     const size_t S = 64;
     ebpf_memory_manager_t* mgr = nullptr;
     REQUIRE(ebpf_memory_manager_initialize(&mgr, N, S) == EBPF_SUCCESS);
@@ -3392,7 +3399,7 @@ TEST_CASE("memory_manager_exhaust_and_rebalance", "[platform]")
         return;
     }
 
-    const uint32_t N = 100;
+    const uint32_t N = _memory_manager_per_cpu_test_block_count(100);
     const size_t S = 64;
     ebpf_memory_manager_t* mgr = nullptr;
     REQUIRE(ebpf_memory_manager_initialize(&mgr, N, S) == EBPF_SUCCESS);
@@ -3437,7 +3444,7 @@ TEST_CASE("memory_manager_cross_cpu_free_triggers_rebalance", "[platform]")
         return;
     }
 
-    const uint32_t N = 100;
+    const uint32_t N = _memory_manager_per_cpu_test_block_count(100);
     const size_t S = 64;
     ebpf_memory_manager_t* mgr = nullptr;
     REQUIRE(ebpf_memory_manager_initialize(&mgr, N, S) == EBPF_SUCCESS);
@@ -3668,6 +3675,95 @@ TEST_CASE("memory_manager_rebalance_no_op_single_cpu", "[platform]")
     }
 
     ebpf_restore_current_thread_cpu_affinity(&old_affinity);
+    ebpf_memory_manager_uninitialize(mgr);
+}
+
+TEST_CASE("memory_manager_dispatch_level_alloc_free", "[platform]")
+{
+    _test_helper test_helper;
+    test_helper.initialize();
+
+    if (ebpf_get_cpu_count() < 2) {
+        return;
+    }
+
+    const uint32_t N = _memory_manager_per_cpu_test_block_count(100);
+    const size_t S = 64;
+    ebpf_memory_manager_t* mgr = nullptr;
+    REQUIRE(ebpf_memory_manager_initialize(&mgr, N, S) == EBPF_SUCCESS);
+
+    GROUP_AFFINITY old_affinity;
+    std::vector<void*> blocks;
+    blocks.reserve(N);
+
+    // Exhaust all blocks while already at DISPATCH_LEVEL (via ebpf_epoch_scope_t),
+    // forcing local fast path, global batch refill, and cross-CPU scavenge at DISPATCH_LEVEL.
+    REQUIRE(ebpf_set_current_thread_cpu_affinity(0, &old_affinity) == EBPF_SUCCESS);
+    {
+        ebpf_epoch_scope_t epoch_scope;
+        for (uint32_t i = 0; i < N; i++) {
+            void* block = ebpf_memory_manager_allocate(mgr);
+            REQUIRE(block != nullptr);
+            blocks.push_back(block);
+        }
+        REQUIRE(ebpf_memory_manager_allocate(mgr) == nullptr);
+        epoch_scope.exit();
+    }
+    ebpf_restore_current_thread_cpu_affinity(&old_affinity);
+
+    // Free all blocks on CPU 1 while at DISPATCH_LEVEL, then scavenge back on CPU 0 at DISPATCH_LEVEL.
+    REQUIRE(ebpf_set_current_thread_cpu_affinity(1, &old_affinity) == EBPF_SUCCESS);
+    {
+        ebpf_epoch_scope_t epoch_scope;
+        for (void* ptr : blocks) {
+            ebpf_memory_manager_free(mgr, ptr);
+        }
+        epoch_scope.exit();
+    }
+    ebpf_restore_current_thread_cpu_affinity(&old_affinity);
+
+    REQUIRE(ebpf_set_current_thread_cpu_affinity(0, &old_affinity) == EBPF_SUCCESS);
+    {
+        ebpf_epoch_scope_t epoch_scope;
+        void* block = ebpf_memory_manager_allocate(mgr);
+        REQUIRE(block != nullptr);
+        ebpf_memory_manager_free(mgr, block);
+        epoch_scope.exit();
+    }
+    ebpf_restore_current_thread_cpu_affinity(&old_affinity);
+
+    ebpf_memory_manager_uninitialize(mgr);
+}
+
+TEST_CASE("memory_manager_unaligned_block_size", "[platform]")
+{
+    _test_helper test_helper;
+    test_helper.initialize();
+
+    const uint32_t N = _memory_manager_per_cpu_test_block_count(32);
+    const size_t S = 37; // Intentionally unaligned.
+    ebpf_memory_manager_t* mgr = nullptr;
+    REQUIRE(ebpf_memory_manager_initialize(&mgr, N, S) == EBPF_SUCCESS);
+
+    std::vector<void*> blocks;
+    blocks.reserve(N);
+    for (uint32_t i = 0; i < N; i++) {
+        void* block = ebpf_memory_manager_allocate(mgr);
+        REQUIRE(block != nullptr);
+        REQUIRE(((uintptr_t)block % (sizeof(void*) * 2)) == 0);
+        REQUIRE(ebpf_memory_manager_owns_block(mgr, block));
+        // An interior pointer within the block must not be reported as a valid block start.
+        REQUIRE(!ebpf_memory_manager_owns_block(mgr, (uint8_t*)block + 1));
+        memset(block, (uint8_t)(i & 0xFF), S);
+        blocks.push_back(block);
+    }
+    REQUIRE(ebpf_memory_manager_allocate(mgr) == nullptr);
+    REQUIRE(!ebpf_memory_manager_owns_block(mgr, nullptr));
+
+    for (void* ptr : blocks) {
+        ebpf_memory_manager_free(mgr, ptr);
+    }
+
     ebpf_memory_manager_uninitialize(mgr);
 }
 

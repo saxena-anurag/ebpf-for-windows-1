@@ -312,7 +312,12 @@ typedef struct _ebpf_epoch_managed_allocation_header
 {
     ebpf_epoch_allocation_header_t base; ///< Base epoch allocation header.
     ebpf_memory_manager_t* manager;      ///< Back-pointer to owning memory manager.
+    void* reserved;                      ///< Padding to maintain 16-byte payload alignment.
 } ebpf_epoch_managed_allocation_header_t;
+
+static_assert(
+    sizeof(ebpf_epoch_managed_allocation_header_t) % (sizeof(void*) * 2) == 0,
+    "Managed allocation header size must preserve payload alignment");
 
 /**
  * @brief Rundown reference used to wait for all work items to complete.
@@ -1048,14 +1053,14 @@ ebpf_epoch_try_allocate_from_manager(_Inout_ ebpf_memory_manager_t* manager)
 void
 ebpf_epoch_free_to_manager(_Inout_ ebpf_memory_manager_t* manager, _Frees_ptr_ void* block)
 {
-    UNREFERENCED_PARAMETER(manager);
-
     if (!block) {
         return;
     }
 
     // Back up to the managed header.
     ebpf_epoch_managed_allocation_header_t* managed_header = (ebpf_epoch_managed_allocation_header_t*)block - 1;
+    ebpf_assert(managed_header->manager == manager);
+    UNREFERENCED_PARAMETER(manager);
 
     // Pool corruption or double free.
     EBPF_EPOCH_FAIL_FAST(FAST_FAIL_HEAP_METADATA_CORRUPTION, managed_header->base.freed_epoch == 0);
@@ -1068,28 +1073,37 @@ ebpf_epoch_free_to_manager(_Inout_ ebpf_memory_manager_t* manager, _Frees_ptr_ v
 size_t
 ebpf_epoch_memory_manager_block_size(size_t usable_size)
 {
-    return sizeof(ebpf_epoch_managed_allocation_header_t) + usable_size;
+    size_t total_size = 0;
+    if (ebpf_safe_size_t_add(sizeof(ebpf_epoch_managed_allocation_header_t), usable_size, &total_size) !=
+        EBPF_SUCCESS) {
+        return 0;
+    }
+    return total_size;
 }
 
 void
 ebpf_epoch_free_to_manager_immediate(_Inout_ ebpf_memory_manager_t* manager, _Frees_ptr_ void* block)
 {
-    UNREFERENCED_PARAMETER(manager);
-
     if (!block) {
         return;
     }
 
     // Back up to the managed header.
     ebpf_epoch_managed_allocation_header_t* managed_header = (ebpf_epoch_managed_allocation_header_t*)block - 1;
+    ebpf_assert(managed_header->manager == manager);
+    UNREFERENCED_PARAMETER(manager);
 
     // Return the block directly to the memory manager without epoch deferral.
     ebpf_memory_manager_free(managed_header->manager, managed_header);
 }
 
 bool
-ebpf_epoch_managed_block_belongs_to_manager(_In_ const ebpf_memory_manager_t* manager, _In_ const void* block)
+ebpf_epoch_managed_block_belongs_to_manager(
+    _In_ const ebpf_memory_manager_t* manager, _Pre_maybenull_ const void* block)
 {
+    if (manager == NULL || block == NULL || (uintptr_t)block < sizeof(ebpf_epoch_managed_allocation_header_t)) {
+        return false;
+    }
     // Back up to the managed header to get the raw block pointer.
     const ebpf_epoch_managed_allocation_header_t* managed_header =
         (const ebpf_epoch_managed_allocation_header_t*)block - 1;

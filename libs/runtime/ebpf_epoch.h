@@ -202,7 +202,8 @@ extern "C"
      * @returns true if the block belongs to this manager's pool.
      */
     bool
-    ebpf_epoch_managed_block_belongs_to_manager(_In_ const ebpf_memory_manager_t* manager, _In_ const void* block);
+    ebpf_epoch_managed_block_belongs_to_manager(
+        _In_ const ebpf_memory_manager_t* manager, _Pre_maybenull_ const void* block);
 
 #ifdef __cplusplus
 }

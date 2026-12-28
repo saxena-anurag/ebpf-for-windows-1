@@ -29,6 +29,11 @@ extern "C"
     /**
      * @brief Allocate one block from the pool.
      *
+     * Safe to call at PASSIVE_LEVEL or DISPATCH_LEVEL. Checks the current CPU's
+     * stack, then batch-refills from the global pool, and finally performs a
+     * non-blocking cross-CPU scavenge if both are empty. Returned blocks are
+     * 16-byte aligned (8-byte on 32-bit) and are not zero-initialized.
+     *
      * @param[in,out] context The memory manager context.
      * @returns Pointer to a block of block_size bytes, or NULL if all blocks are in use.
      */
@@ -36,10 +41,11 @@ extern "C"
     ebpf_memory_manager_allocate(_Inout_ ebpf_memory_manager_t* context);
 
     /**
-     * @brief Try to allocate one block from the pool without blocking.
-     * Unlike ebpf_memory_manager_allocate, this never triggers a synchronous
-     * rebalance. Returns NULL immediately if no block is available in the
-     * per-CPU list or the global pool.
+     * @brief Try to allocate one block from the local per-CPU stack or global pool only.
+     *
+     * Unlike ebpf_memory_manager_allocate, this skips cross-CPU scavenging and
+     * returns NULL immediately if no block is available in the current CPU's
+     * stack or the global pool.
      *
      * @param[in,out] context The memory manager context.
      * @returns Pointer to a block of block_size bytes, or NULL if unavailable.
@@ -73,7 +79,7 @@ extern "C"
      * @returns true if the block is within this manager's raw allocation range.
      */
     bool
-    ebpf_memory_manager_owns_block(_In_ const ebpf_memory_manager_t* context, _In_ const void* block);
+    ebpf_memory_manager_owns_block(_In_ const ebpf_memory_manager_t* context, _Pre_maybenull_ const void* block);
 
 #ifdef __cplusplus
 }

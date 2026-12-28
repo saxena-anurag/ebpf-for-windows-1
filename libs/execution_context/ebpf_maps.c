@@ -270,7 +270,9 @@ typedef struct _ebpf_core_lru_map
     ebpf_core_map_t core_map; //< Core map structure.
     size_t partition_count;   //< Number of LRU partitions. Limited to a maximum of EBPF_LRU_MAXIMUM_PARTITIONS.
     ebpf_memory_manager_t* memory_manager; //< Memory manager for value data allocations.
-    uint32_t padding[12];                  //< Padding to align the partitions array to cache line size.
+    ebpf_epoch_work_item_t*
+        memory_manager_cleanup_work_item; //< Pre-allocated epoch work item for deferred memory manager teardown.
+    uint32_t padding[10];                 //< Padding to align the partitions array to cache line size.
     __declspec(align(EBPF_CACHE_LINE_SIZE)) ebpf_lru_partition_t
         partitions[1]; //< Array of LRU partitions. Limited to a maximum of EBPF_LRU_MAXIMUM_PARTITIONS.
 } ebpf_core_lru_map_t;
@@ -1618,6 +1620,21 @@ _lru_hash_table_notification(
     return EBPF_SUCCESS;
 }
 
+/**
+ * @brief Epoch work item callback that uninitializes the memory manager.
+ * Scheduled as a deferred work item to ensure all epoch-deferred frees
+ * have been processed before the memory manager is torn down.
+ */
+#pragma warning(push)
+#pragma warning(disable : 6101) // The _Inout_ context is consumed (freed), not written back.
+static void
+_ebpf_memory_manager_deferred_uninitialize(_Inout_ void* context)
+{
+    ebpf_memory_manager_t* memory_manager = (ebpf_memory_manager_t*)context;
+    ebpf_memory_manager_uninitialize(memory_manager);
+}
+#pragma warning(pop)
+
 static ebpf_result_t
 _create_lru_hash_map(
     _In_ const ebpf_map_definition_in_memory_t* map_definition,
@@ -1679,12 +1696,33 @@ _create_lru_hash_map(
     {
         ebpf_hash_table_notification_type_t notification_types =
             EBPF_HASH_TABLE_NOTIFICATION_TYPE_ALLOCATE | EBPF_HASH_TABLE_NOTIFICATION_TYPE_FREE;
-        size_t value_data_size = map_definition->value_size + supplemental_value_size;
+        size_t value_data_size = 0;
+        retval = ebpf_safe_size_t_add(map_definition->value_size, supplemental_value_size, &value_data_size);
+        if (retval != EBPF_SUCCESS) {
+            goto Exit;
+        }
         size_t block_size = ebpf_epoch_memory_manager_block_size(value_data_size);
-        uint32_t block_count = map_definition->max_entries * 2;
+        if (block_size == 0) {
+            retval = EBPF_ARITHMETIC_OVERFLOW;
+            goto Exit;
+        }
+        uint32_t block_count = 0;
+        retval = ebpf_safe_uint32_t_multiply(map_definition->max_entries, 2, &block_count);
+        if (retval != EBPF_SUCCESS) {
+            goto Exit;
+        }
         ebpf_memory_manager_t* memory_manager = NULL;
         retval = ebpf_memory_manager_initialize(&memory_manager, block_count, block_size);
         if (retval != EBPF_SUCCESS) {
+            goto Exit;
+        }
+
+        // Pre-allocate the deferred teardown work item so _delete_lru_hash_map cannot fail under OOM.
+        ebpf_epoch_work_item_t* cleanup_work_item =
+            ebpf_epoch_allocate_work_item(memory_manager, _ebpf_memory_manager_deferred_uninitialize);
+        if (cleanup_work_item == NULL) {
+            ebpf_memory_manager_uninitialize(memory_manager);
+            retval = EBPF_NO_MEMORY;
             goto Exit;
         }
 
@@ -1700,11 +1738,13 @@ _create_lru_hash_map(
             memory_manager,
             (ebpf_core_map_t**)&lru_map);
         if (retval != EBPF_SUCCESS) {
+            ebpf_epoch_cancel_work_item(cleanup_work_item);
             ebpf_memory_manager_uninitialize(memory_manager);
             goto Exit;
         }
 
         lru_map->memory_manager = memory_manager;
+        lru_map->memory_manager_cleanup_work_item = cleanup_work_item;
     }
 
     lru_map->partition_count = partition_count;
@@ -1732,6 +1772,9 @@ Exit:
         if (lru_map && lru_map->core_map.data) {
             ebpf_hash_table_destroy((ebpf_hash_table_t*)lru_map->core_map.data);
         }
+        if (lru_map && lru_map->memory_manager_cleanup_work_item) {
+            ebpf_epoch_cancel_work_item(lru_map->memory_manager_cleanup_work_item);
+        }
         if (lru_map && lru_map->memory_manager) {
             ebpf_memory_manager_uninitialize(lru_map->memory_manager);
         }
@@ -1742,26 +1785,12 @@ Exit:
     EBPF_RETURN_RESULT(retval);
 }
 
-/**
- * @brief Epoch work item callback that uninitializes the memory manager.
- * Scheduled as a deferred work item to ensure all epoch-deferred frees
- * have been processed before the memory manager is torn down.
- */
-#pragma warning(push)
-#pragma warning(disable : 6101) // The _Inout_ context is consumed (freed), not written back.
-static void
-_ebpf_memory_manager_deferred_uninitialize(_Inout_ void* context)
-{
-    ebpf_memory_manager_t* memory_manager = (ebpf_memory_manager_t*)context;
-    ebpf_memory_manager_uninitialize(memory_manager);
-}
-#pragma warning(pop)
-
 static void
 _delete_lru_hash_map(_In_ _Post_invalid_ ebpf_core_map_t* map)
 {
     ebpf_core_lru_map_t* lru_map = EBPF_FROM_FIELD(ebpf_core_lru_map_t, core_map, map);
-    ebpf_memory_manager_t* memory_manager = lru_map->memory_manager;
+    ebpf_epoch_work_item_t* cleanup_work_item = lru_map->memory_manager_cleanup_work_item;
+    lru_map->memory_manager_cleanup_work_item = NULL;
 
     // ebpf_hash_table_destroy frees remaining value data immediately (non-deferred).
     // However, previously-deleted entries may still be in the epoch free list
@@ -1769,19 +1798,11 @@ _delete_lru_hash_map(_In_ _Post_invalid_ ebpf_core_map_t* map)
     ebpf_hash_table_destroy((ebpf_hash_table_t*)lru_map->core_map.data);
     ebpf_epoch_free_cache_aligned(map);
 
-    // Schedule memory manager teardown as an epoch work item.
+    // Schedule pre-allocated memory manager teardown work item.
     // This ensures all deferred frees from prior delete/update operations
     // have been processed before the memory manager is uninitialized.
-    if (memory_manager) {
-        ebpf_epoch_work_item_t* work_item =
-            ebpf_epoch_allocate_work_item(memory_manager, _ebpf_memory_manager_deferred_uninitialize);
-        if (work_item) {
-            ebpf_epoch_schedule_work_item(work_item);
-        } else {
-            // If we can't allocate a work item, fall back to immediate uninitialize.
-            // This may trigger an assertion if blocks are still in-flight.
-            ebpf_memory_manager_uninitialize(memory_manager);
-        }
+    if (cleanup_work_item) {
+        ebpf_epoch_schedule_work_item(cleanup_work_item);
     }
 }
 

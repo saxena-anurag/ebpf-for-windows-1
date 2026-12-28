@@ -91,7 +91,7 @@ static _Must_inspect_result_ _Ret_maybenull_ void*
 _ebpf_hash_table_allocate_value(_In_ const ebpf_hash_table_t* hash_table)
 {
     if (hash_table->memory_manager) {
-        void* block = ebpf_epoch_try_allocate_from_manager(hash_table->memory_manager);
+        void* block = ebpf_epoch_allocate_from_manager(hash_table->memory_manager);
         if (block != NULL) {
             return block;
         }
@@ -797,6 +797,11 @@ _ebpf_hash_table_replace_bucket(
         // If the value is NULL, then the caller wants to insert a zeroed value.
         if (value) {
             memcpy(new_data, value, hash_table->value_size);
+            // Recycled blocks from a memory manager are not zero-initialized;
+            // zero the supplemental region expected by notification callbacks (e.g., LRU metadata).
+            if (hash_table->memory_manager && hash_table->supplemental_value_size > 0) {
+                memset(new_data + hash_table->value_size, 0, hash_table->supplemental_value_size);
+            }
         } else {
             memset(new_data, 0, hash_table->value_size + hash_table->supplemental_value_size);
         }

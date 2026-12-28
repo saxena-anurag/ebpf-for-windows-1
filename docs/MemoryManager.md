@@ -1,5 +1,7 @@
 # eBPF Memory Manager – Architecture & Design
 
+> **Performance evaluation & follow-up design analysis:** See [MemoryManagerPerfAnalysis.md](MemoryManagerPerfAnalysis.md) for NetPerf VM benchmark results (`main` vs. memory manager), root-cause analysis of epoch-deferral pool exhaustion under sustained update/replace loops, and next-step design options.
+
 ## 1. Motivation
 
 Today, `ebpf_epoch_allocate()` / `ebpf_epoch_free()` delegate directly to `cxplat_allocate()` (i.e., `ExAllocatePool2`) for every allocation and prepend an `ebpf_epoch_allocation_header_t` for deferred reclamation. This works correctly but incurs pool allocator overhead on every call, which is significant for hot paths like hash-table insert/delete where the value size is known and fixed.
@@ -11,9 +13,9 @@ The memory manager introduces a **pre-allocated, per-CPU block pool** that elimi
 | # | Goal |
 |---|------|
 | G1 | Zero pool-allocator calls on the fast-path alloc/free. |
-| G2 | Lock-free per-CPU fast path (DISPATCH_LEVEL exclusion only). |
+| G2 | Uncontended per-CPU fast path safe at both `PASSIVE_LEVEL` and `DISPATCH_LEVEL`. |
 | G3 | Transparent integration with the existing epoch reclamation system. |
-| G4 | Automatic load balancing when per-CPU lists become empty or full. |
+| G4 | Automatic load balancing via inline batch refill/drain and direct cross-CPU scavenging (no background rebalance threads or affinity hopping). |
 | G5 | Clean separation: new module in `ebpf_memory.c` / `ebpf_memory.h`. |
 
 ### Non-Goals
@@ -37,20 +39,17 @@ ebpf_memory_manager_initialize(
     size_t   block_size);   // S – usable size of each block (bytes)
 
 // 2. Allocate – returns one block from the pool.
-//    If per-CPU and global pools are empty, triggers a synchronous rebalance
-//    to scavenge blocks from other CPUs before returning NULL.
-_Must_inspect_result_
-_Ret_writes_maybenull_(block_size) void*
+//    Safe at PASSIVE_LEVEL or DISPATCH_LEVEL. Checks local per-CPU stack,
+//    then batch-refills from the global pool, and finally performs a
+//    non-blocking direct cross-CPU scavenge before returning NULL.
+//    Returned blocks are 16-byte aligned (8-byte on 32-bit) and are NOT zero-initialized.
+_Must_inspect_result_ _Ret_maybenull_ void*
 ebpf_memory_manager_allocate(_Inout_ ebpf_memory_manager_t* context);
 
-// 2b. Try Allocate – non-blocking variant.
-//     Checks per-CPU list and global pool only. Returns NULL immediately if
-//     no block is available, without triggering a synchronous rebalance.
-//     Use this when the caller can fall back to another allocator (e.g., the
-//     hash table falls back to ebpf_epoch_allocate_with_tag when the pool
-//     is temporarily exhausted due to in-flight epoch-deferred frees).
-_Must_inspect_result_
-_Ret_writes_maybenull_(block_size) void*
+// 2b. Try Allocate – local + global only variant.
+//     Checks per-CPU stack and global pool (with batch refill), skipping
+//     cross-CPU scavenging. Returns NULL immediately if both are empty.
+_Must_inspect_result_ _Ret_maybenull_ void*
 ebpf_memory_manager_try_allocate(_Inout_ ebpf_memory_manager_t* context);
 
 // 3. Free – returns one block to the pool.
@@ -63,7 +62,8 @@ ebpf_memory_manager_free(
 void
 ebpf_memory_manager_uninitialize(_Frees_ptr_ ebpf_memory_manager_t* context);
 
-// 5. Ownership check – returns true if the block belongs to this manager's pool.
+// 5. Ownership check – returns true if the block is a valid aligned block
+//    belonging to this manager's pool.
 bool
 ebpf_memory_manager_owns_block(
     _In_ const ebpf_memory_manager_t* context,
@@ -72,19 +72,29 @@ ebpf_memory_manager_owns_block(
 
 All functions follow existing eBPF naming conventions (`lower_snake_case`, `ebpf_` prefix, SAL annotations, `ebpf_result_t` return).
 
-### 2.1 Why `try_allocate` Exists
+### 2.1 `allocate` vs `try_allocate`
 
-When the memory manager is integrated with epoch-deferred reclamation, blocks freed
-via `ebpf_epoch_free_to_manager` remain in the epoch free list until the epoch advances.
-These blocks are invisible to the memory manager — they are neither in per-CPU lists
-nor in the global pool. The synchronous rebalance in `allocate` attempts to redistribute
-blocks across CPUs, but it cannot reclaim epoch-held blocks. In environments where the
-rebalance work item runs on a separate thread (e.g., usersim), the calling thread's
-spin-wait deadlocks because the work item thread cannot be scheduled.
+Both `ebpf_memory_manager_allocate` and `ebpf_memory_manager_try_allocate` are non-blocking
+and safe to call at `DISPATCH_LEVEL`.
 
-`try_allocate` avoids this by returning NULL immediately when per-CPU and global pools
-are empty, allowing the caller to fall back to the regular pool allocator
-(`ebpf_epoch_allocate_with_tag`). The fallback allocation is slower but always succeeds.
+- `ebpf_memory_manager_allocate` checks the local per-CPU stack, batch-refills from the
+  global pool, and if both are empty performs a direct cross-CPU scavenge (using unlocked
+  acquire-read peeks to skip empty CPUs without touching their locks). When a victim CPU
+  has blocks, it takes one block and spills half of the victim's remaining blocks into the
+  global pool so subsequent allocations hit the global batch-refill path.
+- `ebpf_memory_manager_try_allocate` performs only the local per-CPU check and global pool
+  batch refill, never acquiring remote CPU spin locks.
+
+*Design evolution note:* An earlier prototype used a lock-free per-CPU stack coupled with a
+`PASSIVE_LEVEL` background work item that hopped thread affinity across all CPUs and a
+busy-spinning `_ebpf_memory_synchronous_rebalance`. That design had fatal concurrency issues:
+(1) spin-waiting for a `PASSIVE_LEVEL` worker at `DISPATCH_LEVEL` deadlocks; (2) pinned
+`REALTIME_PRIORITY_CLASS` threads spinning on `YieldProcessor()` starved the affinity-hopping
+worker under stress; and (3) `uninitialize()` spinning on `rebalance_pending` could deadlock
+on usersim's single-threaded `cxplat` work-item pool during deferred map teardown. Replacing
+the background rebalance thread with per-CPU spin locks, inline batch refill/drain, and direct
+cross-CPU scavenging eliminates all of these failure modes while keeping the fast path
+completely uncontended.
 
 ---
 
@@ -97,6 +107,7 @@ are empty, allowing the caller to fall back to the regular pool allocator
 │              ebpf_memory_manager_t              │
 │                                                 │
 │  block_size          : size_t                   │
+│  block_stride        : size_t  (16-byte aligned)│
 │  total_block_count   : uint32_t       (= N)     │
 │  cpu_count           : uint32_t                 │
 │  raw_allocation      : void*  ─── single        │
@@ -108,33 +119,27 @@ are empty, allowing the caller to fall back to the regular pool allocator
 │                               [       ...      ]│
 │                               [per_cpu_entry[P]]│
 │  global_pool         : ─────► global_pool_t     │
-│  rebalance_work_item : cxplat_preemptible_      │
-│                          work_item_t*           │
-│  rebalance_pending   : volatile long (0/1)      │
 │  global_only         : bool                     │
 │     // true if N < EBPF_MEMORY_MIN_BLOCKS_PER_CPU│
 │     // * cpu_count. All blocks in global pool,  │
-│     // no per-CPU entries or rebalancing.        │
+│     // no per-CPU entries.                      │
 └─────────────────────────────────────────────────┘
 ```
 
 **Global-only mode:** When the total block count is too small to meaningfully distribute
 across CPUs (fewer than `EBPF_MEMORY_MIN_BLOCKS_PER_CPU` (8) blocks per CPU), the manager
-uses a single global spin-locked pool with no per-CPU arrays or rebalancing. This avoids
-pathological rebalancing behavior with very few blocks.
+uses a single global spin-locked pool with no per-CPU arrays.
 
-### 3.2 Per-CPU Entry (cache-line aligned, no locks)
+### 3.2 Per-CPU Entry (cache-line aligned, uncontended spin lock)
 
 ```c
 __declspec(align(EBPF_CACHE_LINE_SIZE))
 typedef struct _ebpf_memory_per_cpu_entry
 {
-    void**   slots;        // Array of pointers to free blocks.
-    uint32_t capacity;     // Total slots in this array.
-    uint32_t head;         // Index of next block to allocate (top of stack).
-                           // slots[0..head-1] contain available blocks.
-                           // head == 0  → empty
-                           // head == capacity → full
+    KSPIN_LOCK lock;       // Uncontended on fast path; enables safe cross-CPU scavenge.
+    void**     slots;      // Array of pointers to free blocks.
+    uint32_t   capacity;   // Total slots in this array (~2x initial per-CPU share).
+    uint32_t   head;       // Number of available blocks in this stack (0..capacity).
 } ebpf_memory_per_cpu_entry_t;
 ```
 
@@ -143,7 +148,14 @@ The per-CPU array operates as a **LIFO stack** (push/pop at `head`):
 - **Allocate:** `block = slots[--head]`
 - **Free:** `slots[head++] = block`
 
-No locks needed because the caller raises IRQL to DISPATCH_LEVEL before accessing the per-CPU entry, which pins the thread to the current CPU.
+Each per-CPU entry has its own cache-line-aligned `KSPIN_LOCK`. On the fast path, only the
+owning CPU accesses its entry, so the lock is L1-hot and uncontended. Having a per-CPU lock
+allows another CPU to safely scavenge blocks directly at `DISPATCH_LEVEL` when both its local
+stack and the global pool are empty, without DPCs, work items, or thread-affinity migration.
+
+**Lock ordering invariant:** Whenever both a per-CPU lock and `global_pool.lock` are held,
+the per-CPU lock is ALWAYS acquired first. No code path ever holds two per-CPU locks
+simultaneously. This strict partial order guarantees deadlock freedom.
 
 ### 3.3 Global Pool (protected by a spin lock)
 
@@ -174,205 +186,129 @@ A spin lock is acceptable here because the critical section is O(1) for single-b
 Input:  N (block_count), S (block_size)
 Output: context C
 
-1.  cpu_count = ebpf_get_cpu_count();
+1.  Compute aligned stride:
+       block_stride = align_up(S, sizeof(void*) * 2)   // 16-byte aligned on 64-bit
+    Validate N * block_stride and N * sizeof(void*) with overflow-checked arithmetic.
 
-2.  Allocate the context structure C.
+2.  cpu_count = ebpf_get_cpu_count();
+    global_only = (N < cpu_count * EBPF_MEMORY_MIN_BLOCKS_PER_CPU);
 
-3.  Allocate the raw memory for all N blocks in a single contiguous allocation:
-       raw = cxplat_allocate(N * S)
-    Each block_i starts at raw + i * S.
+3.  Allocate context C, contiguous raw_allocation (N * block_stride), and
+    global_pool.slots (capacity = N). Each block_i starts at raw + i * block_stride.
 
-4.  Allocate global_pool.slots with capacity = N.
+4.  If global_only: populate global_pool with all N blocks and return C.
 
-5.  For each CPU i in [0, cpu_count):
-        a. per_cpu_capacity = ceil(0.80 * N / cpu_count)
-           // Ensure sum of per-cpu capacities >= 80% of N.
-           // Each per-CPU array has room for its share of blocks.
-        b. Allocate per_cpu_entries[i].slots with capacity = per_cpu_capacity.
-
-6.  Distribute blocks:
-        a. global_blocks = floor(0.20 * N)
-        b. per_cpu_blocks = N - global_blocks
-        c. blocks_per_cpu = per_cpu_blocks / cpu_count
+5.  Otherwise (per-CPU mode):
+        a. global_blocks  = floor(0.20 * N)
+           per_cpu_blocks = N - global_blocks
+           blocks_per_cpu = per_cpu_blocks / cpu_count
            remainder      = per_cpu_blocks % cpu_count
+           max_initial    = blocks_per_cpu + (remainder > 0 ? 1 : 0)
+        b. per_cpu_capacity = min(N, max(2, max_initial * 2))
+           // 2x initial fill means each CPU starts at ~50% capacity (the equilibrium
+           // target), providing hysteresis for both bursts of frees and bursts of allocs.
+        c. Initialize each per-CPU KSPIN_LOCK and allocate slots[per_cpu_capacity].
+        d. Distribute 80% of blocks across per-CPU stacks and remaining 20% to global_pool.
 
-        d. block_index = 0
-        e. For each CPU i:
-              count_i = blocks_per_cpu + (i < remainder ? 1 : 0)
-              For j in [0, count_i):
-                  per_cpu_entries[i].slots[j] = raw + block_index * S
-                  block_index++
-              per_cpu_entries[i].head = count_i   // Stack has count_i items.
-
-        f. For j in [0, global_blocks):
-              global_pool.slots[j] = raw + block_index * S
-              block_index++
-           global_pool.count = global_blocks
-
-7.  Pre-allocate the rebalance work item (cxplat_preemptible_work_item).
-
-8.  Return C.
+6.  Return C.
 ```
 
 **Capacity sizing rationale:**
-- Global pool capacity = N (100%) so it can absorb all blocks in the worst case where every per-CPU list is drained to global.
-- Per-CPU capacity is sized to hold its fair share; during rebalancing, blocks are redistributed up to this capacity.
+- Global pool capacity = N (100%) so it can absorb all blocks in the worst case.
+- Per-CPU capacity = `~2x` initial per-CPU share (`~50%` initial fill) so batch refill (from empty to 50%) and batch drain (from 100% to 50%) have full hysteresis and never thrash `global_pool.lock`.
 
-### 4.2 Allocate (`ebpf_memory_manager_allocate`)
+### 4.2 Allocate (`ebpf_memory_manager_allocate` / `ebpf_memory_manager_try_allocate`)
 
 ```
 1.  old_irql = ebpf_raise_irql_to_dispatch_if_needed()
-2.  cpu_id = ebpf_get_current_cpu()
-3.  entry = context->per_cpu_entries[cpu_id]
+2.  cpu_id   = ebpf_get_current_cpu()
+3.  entry    = &context->per_cpu_entries[cpu_id]
 
-4.  IF entry->head > 0:                        // ── Fast Path ──
-        block = entry->slots[--entry->head]
-        ebpf_lower_irql_from_dispatch_if_needed(old_irql)
-        return block
-
-5.  // ── Slow Path 1: per-CPU list is empty, try global pool ──
-    KeAcquireSpinLockAtDpcLevel(&context->global_pool.lock)
-    IF context->global_pool.count > 0:
-        block = context->global_pool.slots[--context->global_pool.count]
-        KeReleaseSpinLockFromDpcLevel(&context->global_pool.lock)
-        _ebpf_memory_trigger_rebalance(context)     // Async refill
-        ebpf_lower_irql_from_dispatch_if_needed(old_irql)
-        return block
-    KeReleaseSpinLockFromDpcLevel(&context->global_pool.lock)
-
-6.  // ── Slow Path 2: global pool also empty, scavenge from other CPUs ──
-    //
-    // Blocks may still exist in other CPUs' per-CPU lists due to cross-CPU
-    // free patterns (allocated on CPU A, freed on CPU B → block sits in B's
-    // list). Without this step the allocation would falsely return NULL even
-    // though the system has available blocks.
-    //
-    // Trigger a *synchronous* rebalance (or inline scavenge) before giving up.
-    // Two options are discussed below; Option 6a is recommended.
-    //
-    // ── Option 6a: Synchronous targeted scavenge (recommended) ──
-    //   Lower IRQL, send a synchronous rebalance request via targeted DPCs
-    //   to all CPUs (same mechanism as the async rebalance but waited on).
-    //   After the rebalance completes, retry from step 1.
-    //
-    //   ebpf_lower_irql_from_dispatch_if_needed(old_irql)
-    //   _ebpf_memory_synchronous_rebalance(context)   // blocks until done
-    //   // Retry allocation (go back to step 1).
-    //   // If retry also fails → all N blocks are genuinely in use → return NULL.
-    //
-    // ── Option 6b: Inline steal from a neighbor ──
-    //   While still at DISPATCH_LEVEL, peek at other CPUs' head counts via
-    //   a volatile read (safe because head is only modified at DISPATCH on
-    //   the owning CPU — the read is racy but conservative: we might see a
-    //   stale value, never an invalid one).  If a neighbor has blocks, send
-    //   a targeted DPC to that specific CPU to transfer K blocks into the
-    //   global pool, then retry.
-    //
-    //   This avoids the cost of touching all CPUs but requires more complex
-    //   code and has the race caveat above.
-    //
-    // After either option, if the retry still fails:
-
-7.  // All N blocks are genuinely in use – allocation fails.
-    ebpf_lower_irql_from_dispatch_if_needed(old_irql)
-    return NULL
-```
-
-#### 4.2.1 Why the Global Pool Can Be Empty While Blocks Exist
-
-Consider an 8-CPU system with 1000 blocks:
-
-```
-Initial distribution:
-  Per-CPU: 100 blocks each (800 total)
-  Global:  200 blocks
-
-Workload: All allocations happen on CPU 0, all frees happen on CPUs 1–7.
-
-After 300 allocations on CPU 0:
-  CPU 0:  0 blocks  (exhausted its 100, then drew 200 from global)
-  Global: 0 blocks  (drained by CPU 0)
-  CPU 1:  140 blocks (original 100 + 40 freed here)
-  CPU 2:  130 blocks ...
-  ...
-  Total available: 700 blocks, but CPU 0 sees 0 locally and 0 in global.
-```
-
-Without step 6, the 301st allocation on CPU 0 returns NULL despite 700 free blocks
-existing system-wide. The synchronous rebalance in step 6 corrects this by
-redistributing blocks before declaring failure.
-
-#### 4.2.2 Synchronous Rebalance Design
-
-```c
-static void
-_ebpf_memory_synchronous_rebalance(_Inout_ ebpf_memory_manager_t* context)
-{
-    // 1. Set rebalance_pending to prevent concurrent async rebalances.
-    InterlockedExchange(&context->rebalance_pending, 1);
-
-    // 2. Phase 1 – Drain: For each CPU, queue a targeted DPC that moves
-    //    excess blocks (head > target) into the global pool.
-    //    Wait for all DPCs to complete via KEVENT.
-
-    // 3. Phase 2 – Fill: For each CPU, queue a targeted DPC that pulls
-    //    blocks from the global pool to reach target level.
-    //    Wait for all DPCs to complete via KEVENT.
-
-    // 4. Clear rebalance_pending.
-    InterlockedExchange(&context->rebalance_pending, 0);
-}
-```
-
-This is called **at most once per allocation** and only on the rare path where both
-per-CPU and global are empty. The cost (~16 μs for 8 CPUs) is acceptable because
-the alternative is a false allocation failure.
-
-#### 4.2.3 Retry Limit
-
-To avoid an infinite retry loop if all blocks are genuinely in use, the allocate
-function retries **exactly once** after the synchronous rebalance:
-
-```
-6.  _ebpf_memory_synchronous_rebalance(context)
-    // Retry steps 1–5 exactly once.
-    old_irql = ebpf_raise_irql_to_dispatch_if_needed()
-    entry = context->per_cpu_entries[ebpf_get_current_cpu()]
+4.  // ── Tier 1: Fast Path (uncontended per-CPU lock) ──
+    KeAcquireSpinLockAtDpcLevel(&entry->lock)
     IF entry->head > 0:
         block = entry->slots[--entry->head]
+        KeReleaseSpinLockFromDpcLevel(&entry->lock)
         ebpf_lower_irql_from_dispatch_if_needed(old_irql)
         return block
-    // Per-CPU still empty after rebalance → check global one more time.
+
+5.  // ── Tier 2: Slow Path 1 – Batch refill from global pool ──
+    // Lock order: entry->lock -> global_pool.lock
     KeAcquireSpinLockAtDpcLevel(&context->global_pool.lock)
     IF context->global_pool.count > 0:
         block = context->global_pool.slots[--context->global_pool.count]
+        refill = min(entry->capacity / 2, context->global_pool.count)
+        FOR j in [0, refill):
+            entry->slots[entry->head++] = context->global_pool.slots[--context->global_pool.count]
         KeReleaseSpinLockFromDpcLevel(&context->global_pool.lock)
+        KeReleaseSpinLockFromDpcLevel(&entry->lock)
         ebpf_lower_irql_from_dispatch_if_needed(old_irql)
         return block
     KeReleaseSpinLockFromDpcLevel(&context->global_pool.lock)
-7.  // All N blocks are genuinely in use.
+    KeReleaseSpinLockFromDpcLevel(&entry->lock)
+
+    IF try_allocate (allow_scavenge == false):
+        ebpf_lower_irql_from_dispatch_if_needed(old_irql)
+        return NULL
+
+6.  // ── Tier 3: Slow Path 2 – Direct non-blocking cross-CPU scavenge ──
+    // entry->lock is released before acquiring any victim->lock (at most one per-CPU lock held).
+    FOR offset in [1, cpu_count):
+        victim = &context->per_cpu_entries[(cpu_id + offset) % cpu_count]
+        IF ReadAcquire(&victim->head) == 0:
+            continue                                 // Skip empty CPUs without locking
+        KeAcquireSpinLockAtDpcLevel(&victim->lock)
+        IF victim->head > 0:
+            block = victim->slots[--victim->head]
+            // Spill half of victim's remaining blocks to global_pool so subsequent
+            // allocations hit Tier 2 batch-refill instead of scanning CPUs again.
+            spill = victim->head / 2
+            IF spill > 0:
+                KeAcquireSpinLockAtDpcLevel(&context->global_pool.lock)
+                Move 'spill' blocks from victim->slots to global_pool.slots
+                KeReleaseSpinLockFromDpcLevel(&context->global_pool.lock)
+            KeReleaseSpinLockFromDpcLevel(&victim->lock)
+            ebpf_lower_irql_from_dispatch_if_needed(old_irql)
+            return block
+        KeReleaseSpinLockFromDpcLevel(&victim->lock)
+
+7.  // Final check of global_pool (in case another CPU spilled during our scan).
+    IF ReadAcquire(&context->global_pool.count) > 0:
+        KeAcquireSpinLockAtDpcLevel(&context->global_pool.lock)
+        IF context->global_pool.count > 0:
+            block = context->global_pool.slots[--context->global_pool.count]
+        KeReleaseSpinLockFromDpcLevel(&context->global_pool.lock)
+
     ebpf_lower_irql_from_dispatch_if_needed(old_irql)
-    return NULL
+    return block   // NULL if all N blocks are genuinely in use
 ```
 
 ### 4.3 Free (`ebpf_memory_manager_free`)
 
 ```
-1.  old_irql = ebpf_raise_irql_to_dispatch_if_needed()
-2.  cpu_id = ebpf_get_current_cpu()
-3.  entry = context->per_cpu_entries[cpu_id]
+1.  Validate block != NULL and ebpf_memory_manager_owns_block(context, block)
+    (asserts in Debug; safely returns without corrupting pool in Release).
 
-4.  IF entry->head < entry->capacity:          // ── Fast Path ──
+2.  old_irql = ebpf_raise_irql_to_dispatch_if_needed()
+3.  cpu_id   = ebpf_get_current_cpu()
+4.  entry    = &context->per_cpu_entries[cpu_id]
+
+5.  // ── Fast Path ──
+    KeAcquireSpinLockAtDpcLevel(&entry->lock)
+    IF entry->head < entry->capacity:
         entry->slots[entry->head++] = block
+        KeReleaseSpinLockFromDpcLevel(&entry->lock)
         ebpf_lower_irql_from_dispatch_if_needed(old_irql)
         return
 
-5.  // ── Slow Path: per-CPU list is full ──
+6.  // ── Slow Path: per-CPU stack full – batch-drain half to global pool ──
+    // Lock order: entry->lock -> global_pool.lock
+    drain_count = entry->head - (entry->capacity / 2)
     KeAcquireSpinLockAtDpcLevel(&context->global_pool.lock)
-    ASSERT(context->global_pool.count < context->global_pool.capacity)
-    context->global_pool.slots[context->global_pool.count++] = block
+    Push 'block' and 'drain_count' blocks from entry->slots to global_pool.slots
+    (guarded by count < capacity)
     KeReleaseSpinLockFromDpcLevel(&context->global_pool.lock)
-    _ebpf_memory_trigger_rebalance(context)         // Async rebalance
+    KeReleaseSpinLockFromDpcLevel(&entry->lock)
     ebpf_lower_irql_from_dispatch_if_needed(old_irql)
 ```
 
@@ -380,137 +316,56 @@ function retries **exactly once** after the synchronous rebalance:
 
 ```
 1.  total_returned = global_pool.count
-    For each CPU i:
+    For each CPU i (if not global_only):
         total_returned += per_cpu_entries[i].head
     ASSERT(total_returned == total_block_count)  // All blocks returned.
 
-2.  Cancel / free the rebalance work item.
-3.  cxplat_free(raw_allocation)                  // Single free for all blocks.
-4.  Free per_cpu_entries[i].slots for each CPU.
-5.  Free global_pool.slots.
-6.  Free the context C.
+2.  Free per_cpu_entries[i].slots for each CPU, then per_cpu_entries.
+3.  Free global_pool.slots.
+4.  Free raw_allocation (single free for all blocks).
+5.  Free the context C.
 ```
+
+Because there is no background rebalance work item, `uninitialize` never spins or waits
+on worker threads and cannot deadlock when invoked from an epoch work item callback.
 
 ---
 
 ## 5. Load Balancing
 
-### 5.1 Trigger Conditions
+### 5.1 Implemented Approach: Inline Batch Refill/Drain + Direct Cross-CPU Scavenge
 
-A rebalance is triggered (asynchronously) when either of the following occurs during alloc or free:
-1. A per-CPU list becomes **empty** (alloc had to fall back to global pool).
-2. A per-CPU list becomes **full** (free had to push to global pool).
+Rather than scheduling a separate `PASSIVE_LEVEL` background work item to hop thread affinity
+across CPUs, load balancing is performed **inline at `DISPATCH_LEVEL`** in O(batch) time:
 
-### 5.2 Trigger Mechanism
+1. **Batch refill on empty (`allocate` / `try_allocate` Tier 2):** When a CPU's stack hits 0,
+   it pulls `min(capacity / 2, global_pool.count)` blocks from `global_pool` in a single lock
+   acquisition, restoring the CPU toward 50% fill.
+2. **Batch drain on full (`free` slow path):** When a CPU's stack hits `capacity`, it pushes
+   half its stack (`capacity - capacity / 2` blocks) plus the freed block to `global_pool` in
+   a single lock acquisition, returning the CPU to 50% fill.
+3. **Direct cross-CPU scavenge on exhaustion (`allocate` Tier 3):** When both the local stack
+   and `global_pool` are empty, `allocate` peeks at remote CPUs' `head` via `ReadAcquire`
+   (zero lock traffic on empty CPUs), steals one block from the first non-empty CPU, and
+   spills half of that CPU's remaining blocks into `global_pool` so subsequent allocations
+   refill in batches from `global_pool`.
 
-```c
-static void
-_ebpf_memory_trigger_rebalance(_Inout_ ebpf_memory_manager_t* context)
-{
-    // Use InterlockedCompareExchange to ensure only one rebalance is in-flight.
-    if (InterlockedCompareExchange(&context->rebalance_pending, 1, 0) == 0) {
-        cxplat_queue_preemptible_work_item(context->rebalance_work_item);
-    }
-}
-```
+### 5.2 Earlier Proposals Evaluated (Historical Context)
 
-The work item runs at PASSIVE_LEVEL on an arbitrary thread.
+Earlier design iterations evaluated three asynchronous rebalancing proposals using a
+`PASSIVE_LEVEL` work item (Proposal A: fair-share redistribution, Proposal B: 25%/50%/75%
+watermark-based rebalancing, Proposal C: DPC work-stealing). Proposal B was initially
+prototyped, but testing revealed fundamental concurrency problems with background
+affinity-hopping rebalance threads:
+- Calling `allocate` at `DISPATCH_LEVEL` deadlocked when waiting for a `PASSIVE_LEVEL` worker.
+- Under exhaustion stress with pinned `REALTIME_PRIORITY_CLASS` threads, spinning in
+  `YieldProcessor()` starved the affinity-hopping worker across all CPUs.
+- Calling `uninitialize` from a deferred epoch work item deadlocked on usersim's 1-thread
+  `cxplat` work-item pool when a rebalance work item was queued behind it.
 
-### 5.3 Load Balancing Proposals
-
-Below are three proposals for the rebalancing algorithm, in increasing order of complexity.
-
-#### Proposal A: Simple Fair-Share Redistribution (Recommended for v1)
-
-**Algorithm:**
-```
-1.  Compute target = total_available_blocks / cpu_count
-    (total_available = global_pool.count + Σ per_cpu[i].head)
-
-2.  Phase 1 – Drain excess from each CPU into the global pool:
-    For each CPU i:
-        Raise IRQL and set affinity to CPU i (or send a DPC to CPU i).
-        excess = per_cpu[i].head - target
-        IF excess > 0:
-            Transfer min(excess, global_can_absorb) blocks:
-                global_pool.slots[count++] = per_cpu[i].slots[--head]
-            (Per-CPU side is lock-free; global side under spin lock.)
-
-3.  Phase 2 – Fill deficient CPUs from the global pool:
-    For each CPU i:
-        Raise IRQL and set affinity to CPU i (or send a DPC to CPU i).
-        deficit = target - per_cpu[i].head
-        IF deficit > 0:
-            Transfer min(deficit, global_pool.count) blocks:
-                per_cpu[i].slots[head++] = global_pool.slots[--count]
-
-4.  InterlockedExchange(&context->rebalance_pending, 0)
-```
-
-**Per-CPU access without locks:**
-Since per-CPU arrays can only be safely modified on their owning CPU, the rebalance worker must execute on each CPU. Two approaches:
-
-- **Option 1 – Targeted DPCs:** Queue a KDPC targeted to each CPU. The DPC runs at DISPATCH_LEVEL on that CPU and performs the transfer. This is the recommended approach because it matches the existing pattern in the epoch module (inter-CPU messaging via `ebpf_timed_work_queue`).
-
-- **Option 2 – Rebalance via the existing epoch messaging system:** Send a custom message type through the `ebpf_timed_work_queue` on each CPU, similar to how `EBPF_EPOCH_CPU_MESSAGE_TYPE_PROPOSE_RELEASE_EPOCH` propagates.
-
-**Pros:** Simple, deterministic, O(cpu_count) messages.  
-**Cons:** May over-correct if workload is asymmetric.
-
-#### Proposal B: Watermark-Based Rebalancing
-
-**Algorithm:**
-```
-Define two watermarks per CPU:
-    low_watermark  = 0.25 * per_cpu_capacity
-    high_watermark = 0.75 * per_cpu_capacity
-
-1.  For each CPU i (via targeted DPC):
-        IF per_cpu[i].head < low_watermark:
-            // Refill from global pool.
-            refill_count = target_fill - per_cpu[i].head
-            // where target_fill = 0.50 * per_cpu_capacity
-            Lock global pool.
-            Transfer min(refill_count, global_pool.count) blocks to per_cpu[i].
-            Unlock global pool.
-
-        ELSE IF per_cpu[i].head > high_watermark:
-            // Drain to global pool.
-            drain_count = per_cpu[i].head - target_fill
-            Lock global pool.
-            Transfer drain_count blocks from per_cpu[i] to global pool.
-            Unlock global pool.
-
-2.  InterlockedExchange(&context->rebalance_pending, 0)
-```
-
-**Pros:** Only moves blocks that are clearly in excess/deficit; avoids thrashing.  
-**Cons:** Slightly more complex; watermarks need tuning.
-
-#### Proposal C: Work-Stealing (Most Complex)
-
-**Concept:** Instead of a central rebalance, an empty CPU directly steals from a neighbor.
-
-```
-On alloc slow path (per-CPU empty, global also empty):
-    For neighbor in [cpu_id+1, cpu_id+2, ..., wrapping]:
-        IF per_cpu[neighbor].head > threshold:
-            // Send a targeted DPC to neighbor to transfer K blocks.
-            break
-```
-
-**Pros:** Minimal latency for refill; no global coordination.  
-**Cons:** Requires inter-CPU communication for every steal; complex correctness argument around concurrent modification; potential cache-line bouncing on the neighbor's per-CPU entry. Not recommended for v1.
-
-### 5.4 Recommendation
-
-**Proposal B (watermark-based)** was selected for the implementation. It provides better behavior
-for asymmetric workloads by only moving blocks that are clearly in excess/deficit, avoiding
-thrashing under skewed access patterns. The implementation uses watermarks at 25% (low), 50%
-(target), and 75% (high) of per-CPU capacity.
-
-*Note: The original design recommended Proposal A for v1. During implementation, Proposal B was
-adopted directly due to its modest additional complexity and better suitability for real workloads.*
+Inline batch refill/drain + direct cross-CPU scavenging achieves the same self-balancing
+behavior with lower worst-case latency (sub-microsecond vs tens of microseconds), zero
+background threads, and complete `DISPATCH_LEVEL` safety.
 
 ---
 
@@ -543,10 +398,12 @@ LRU Hash table create
 
 Hash table insert (value allocation)
   └─► _ebpf_hash_table_allocate_value(hash_table)
-        ├─► ebpf_epoch_try_allocate_from_manager(mgr)  // Non-blocking
-        │     └─► ebpf_memory_manager_try_allocate(mgr) // Pool-free fast path
+        ├─► ebpf_epoch_allocate_from_manager(mgr)       // Non-blocking, DISPATCH_LEVEL-safe
+        │     └─► ebpf_memory_manager_allocate(mgr)     // Fast path + global refill + direct scavenge
         │           └─► Return pre-allocated block (or NULL if exhausted)
         └─► If NULL: fallback to hash_table->allocate() // Regular epoch alloc
+  └─► Copy value; if recycled from memory_manager and supplemental_value_size > 0,
+      zero supplemental bytes (e.g., ebpf_lru_entry_t metadata).
 
 Hash table delete/update (value free, deferred)
   └─► _ebpf_hash_table_free_value(hash_table, ptr)
@@ -571,24 +428,31 @@ LRU Hash table destroy
 
 **Key design decisions:**
 
-1. **Non-blocking allocation (`try_allocate`):** The hash table uses `ebpf_epoch_try_allocate_from_manager`
-   which never triggers a synchronous rebalance. If the pool is temporarily exhausted (blocks held by
-   epoch-deferred frees), the hash table falls back to `ebpf_epoch_allocate_with_tag`.
+1. **Non-blocking allocation at `DISPATCH_LEVEL`:** The hash table uses `ebpf_epoch_allocate_from_manager`,
+   which is non-blocking and safe while holding the hash bucket spin lock at `DISPATCH_LEVEL`. It checks
+   the local per-CPU stack, batch-refills from the global pool, and performs direct cross-CPU scavenging
+   before falling back to `hash_table->allocate` (regular pool allocator) if all pre-allocated blocks are
+   live or held by in-flight epoch-deferred frees.
 
-2. **Ownership-based free routing:** Since fallback allocations come from the regular pool allocator,
+2. **Supplemental metadata zeroing on recycled blocks:** Because recycled pool blocks retain previous
+   contents for fast-path performance, `_ebpf_hash_table_replace_bucket` zeroes the `supplemental_value_size`
+   tail when `value != NULL` and `memory_manager != NULL`. This preserves the invariant required by
+   `_initialize_lru_entry` (which expects zero-initialized `ebpf_lru_entry_t` generation fields).
+
+3. **Ownership-based free routing:** Since fallback allocations come from the regular pool allocator,
    the free path must determine whether a block belongs to the memory manager or was allocated via
-   fallback. `ebpf_epoch_managed_block_belongs_to_manager` checks if the block's raw pointer falls
-   within the memory manager's contiguous allocation range.
+   fallback. `ebpf_epoch_managed_block_belongs_to_manager` verifies the raw header pointer falls on a
+   valid `block_stride` boundary within `[raw_allocation, raw_allocation + N * block_stride)`.
 
-3. **Immediate free during destroy:** `ebpf_hash_table_destroy` uses `_ebpf_hash_table_free_value_immediate`
+4. **Immediate free during destroy:** `ebpf_hash_table_destroy` uses `_ebpf_hash_table_free_value_immediate`
    which returns blocks directly to the memory manager (bypassing epoch deferral). This is safe because
    there are no concurrent readers during destroy.
 
-4. **Deferred memory manager teardown:** The memory manager cannot be uninitialized immediately in the
-   map's delete path because previously-deleted entries may still be in the epoch free list. The map
-   delete is itself called from an epoch work item, so calling `ebpf_epoch_synchronize()` would deadlock.
-   Instead, an epoch work item is scheduled to uninitialize the memory manager after all pending
-   epoch-deferred frees have been processed.
+5. **Pre-allocated deferred memory manager teardown:** The memory manager cannot be uninitialized immediately
+   in the map's delete path because previously-deleted entries may still be in other CPUs' epoch free lists.
+   The epoch work item (`memory_manager_cleanup_work_item`) is pre-allocated during `_create_lru_hash_map`
+   (and canceled on creation error), so `_delete_lru_hash_map` schedules teardown infallibly without
+   allocating memory or risking fallback-to-immediate teardown under OOM / fault injection.
 
 ### 6.3 Epoch Allocation Header Extension
 
@@ -623,6 +487,7 @@ typedef struct _ebpf_epoch_managed_allocation_header
 {
     ebpf_epoch_allocation_header_t base;
     ebpf_memory_manager_t* manager;         // Back-pointer to owning manager.
+    void* reserved;                         // Padding to keep header 16-byte aligned (48 bytes on 64-bit).
 } ebpf_epoch_managed_allocation_header_t;
 
 // Allocate a block from a memory manager, under epoch control.
@@ -698,11 +563,12 @@ A `memory_manager` pointer is stored in the hash table struct. Three internal he
 value allocations and frees:
 
 ```c
-// Allocate value data: try memory manager first, fall back to regular allocator.
+// Allocate value data: try memory manager first (non-blocking, DISPATCH_LEVEL-safe),
+// fall back to regular allocator if exhausted.
 static void* _ebpf_hash_table_allocate_value(const ebpf_hash_table_t* hash_table)
 {
     if (hash_table->memory_manager) {
-        void* block = ebpf_epoch_try_allocate_from_manager(hash_table->memory_manager);
+        void* block = ebpf_epoch_allocate_from_manager(hash_table->memory_manager);
         if (block != NULL) return block;
         // Pool exhausted — fall back to regular allocator.
     }
@@ -768,19 +634,18 @@ state. If the pool is still exhausted, the fallback allocator handles the overfl
 static void _delete_lru_hash_map(ebpf_core_map_t* map)
 {
     ebpf_core_lru_map_t* lru_map = ...;
-    ebpf_memory_manager_t* memory_manager = lru_map->memory_manager;
+    ebpf_epoch_work_item_t* cleanup_work_item = lru_map->memory_manager_cleanup_work_item;
+    lru_map->memory_manager_cleanup_work_item = NULL;
 
     // Destroy hash table — remaining entries freed immediately (non-deferred).
     ebpf_hash_table_destroy(lru_map->core_map.data);
     ebpf_epoch_free_cache_aligned(map);
 
-    // Schedule deferred memory manager teardown via epoch work item.
+    // Schedule pre-allocated deferred memory manager teardown work item.
     // This ensures all prior epoch-deferred frees have been processed
-    // before the memory manager is uninitialized.
-    if (memory_manager) {
-        ebpf_epoch_work_item_t* work_item = ebpf_epoch_allocate_work_item(
-            memory_manager, _ebpf_memory_manager_deferred_uninitialize);
-        ebpf_epoch_schedule_work_item(work_item);
+    // before the memory manager is uninitialized, and cannot fail under OOM.
+    if (cleanup_work_item) {
+        ebpf_epoch_schedule_work_item(cleanup_work_item);
     }
 }
 ```
@@ -796,22 +661,17 @@ memory manager uninitialize as an epoch work item ensures it runs after those de
 
 | Operation | IRQL | Synchronization |
 |-----------|------|-----------------|
-| Per-CPU alloc/free (fast path) | DISPATCH_LEVEL | None needed – CPU affinity at DISPATCH prevents preemption and migration. |
-| Global pool access (slow path) | DISPATCH_LEVEL | `KSPIN_LOCK` (`KeAcquireSpinLockAtDpcLevel`). |
-| Rebalance trigger | DISPATCH_LEVEL | `InterlockedCompareExchange` on `rebalance_pending` flag. |
-| Rebalance execution | DISPATCH_LEVEL (DPC per CPU) | Per-CPU portion is lock-free (runs on owning CPU). Global portion under spin lock. |
-| Initialize / Uninitialize | PASSIVE_LEVEL | Single-threaded by contract (startup/shutdown). |
+| Per-CPU alloc/free (fast path) | DISPATCH_LEVEL | Uncontended per-CPU `KSPIN_LOCK` (`KeAcquireSpinLockAtDpcLevel`). |
+| Batch refill / drain with global pool | DISPATCH_LEVEL | `per_cpu[cpu_id].lock` -> `global_pool.lock` (strict lock order). |
+| Direct cross-CPU scavenge (`allocate` Tier 3) | DISPATCH_LEVEL | Releases own per-CPU lock first; `ReadAcquire` peek on `victim->head`; then `victim->lock` -> `global_pool.lock`. |
+| Initialize / Uninitialize | PASSIVE_LEVEL | Single-threaded by contract (startup/shutdown); no background worker to wait on. |
 
-### 7.1 Why No Locks on Per-CPU Data
+### 7.1 Lock Ordering & Deadlock Freedom
 
-The pattern mirrors the existing epoch module:
-
-1. Caller raises IRQL to DISPATCH_LEVEL via `ebpf_raise_irql_to_dispatch_if_needed()`.
-2. At DISPATCH_LEVEL, the thread is pinned to the current CPU and cannot be preempted by another thread on the same CPU.
-3. The per-CPU `slots[]` array and `head` index are only ever accessed by code running on that CPU at DISPATCH_LEVEL.
-4. The rebalance worker accesses each CPU's data by running a targeted DPC on that specific CPU.
-
-Therefore, no locks or atomics are needed for per-CPU state.
+1. Caller raises IRQL to `DISPATCH_LEVEL` via `ebpf_raise_irql_to_dispatch_if_needed()` (no-op if already at `DISPATCH_LEVEL`).
+2. Strict lock hierarchy: `per_cpu[*].lock` < `global_pool.lock`.
+3. No code path ever acquires two `per_cpu` locks simultaneously (the local `entry->lock` is released before scavenging remote CPUs).
+4. Because no background work items or synchronous waits are used, all allocation and free operations complete strictly at `DISPATCH_LEVEL` without blocking.
 
 ---
 
@@ -888,7 +748,7 @@ This gives O(1) alloc and free with excellent cache behavior (sequential access 
 ```
 libs/runtime/
 ├── ebpf_memory.h       // Public API: initialize, allocate, try_allocate, free, uninitialize, owns_block
-├── ebpf_memory.c       // Implementation: per-CPU arrays, global pool, watermark-based rebalancing
+├── ebpf_memory.c       // Implementation: per-CPU spin-locked stacks, global pool, batch refill/drain, direct scavenge
 ├── ebpf_epoch.h        // Extended with epoch-managed allocation APIs
 ├── ebpf_epoch.c        // Extended _ebpf_epoch_release_free_list with MANAGED case
 ├── ebpf_hash_table.h   // Extended with optional memory_manager field in creation options
@@ -1208,12 +1068,12 @@ Scenario: P1 – Single-CPU Sequential Alloc/Free (M=100,000, N=10,000, S=64)
 | Component | Change |
 |-----------|--------|
 | **New: `ebpf_memory.h`** | Public API for memory manager (initialize, allocate, try_allocate, free, uninitialize, owns_block). |
-| **New: `ebpf_memory.c`** | Full implementation including per-CPU arrays, global pool, watermark-based load balancing (Proposal B), global-only mode for small block counts. |
+| **New: `ebpf_memory.c`** | Full implementation with per-CPU spin-locked stacks, global pool, inline batch refill/drain, direct non-blocking cross-CPU scavenging, 16-byte block-stride alignment, and global-only mode for small block counts. |
 | **`ebpf_epoch.c`** | Add `EBPF_EPOCH_ALLOCATION_MANAGED` case in `_ebpf_epoch_release_free_list`. Add `ebpf_epoch_allocate_from_manager`, `ebpf_epoch_try_allocate_from_manager`, `ebpf_epoch_free_to_manager`, `ebpf_epoch_free_to_manager_immediate`, `ebpf_epoch_memory_manager_block_size`, `ebpf_epoch_managed_block_belongs_to_manager`. |
 | **`ebpf_epoch.h`** | Declare new epoch APIs. Extend `ebpf_epoch_allocation_type_t` enum. |
 | **`ebpf_hash_table.h`** | Add optional `memory_manager` field to `ebpf_hash_table_creation_options_t`. |
 | **`ebpf_hash_table.c`** | Add `memory_manager` to hash table struct. Route value allocations through memory manager with fallback. Ownership-based free routing. Immediate free during destroy. |
-| **`ebpf_maps.c`** | LRU hash map (`BPF_MAP_TYPE_LRU_HASH`, `BPF_MAP_TYPE_LRU_PERCPU_HASH`) creates memory manager with 2x `max_entries` blocks. `_delete_lru_hash_map` uses deferred epoch work item for memory manager teardown. `ebpf_core_lru_map_t` gains `memory_manager` field. Regular `BPF_MAP_TYPE_HASH` is unchanged. |
+| **`ebpf_maps.c`** | LRU hash map (`BPF_MAP_TYPE_LRU_HASH`, `BPF_MAP_TYPE_LRU_PERCPU_HASH`) creates memory manager with 2x `max_entries` blocks (overflow-checked) and pre-allocates `memory_manager_cleanup_work_item` for infallible deferred teardown in `_delete_lru_hash_map`. Regular `BPF_MAP_TYPE_HASH` is unchanged. |
 
 ---
 
