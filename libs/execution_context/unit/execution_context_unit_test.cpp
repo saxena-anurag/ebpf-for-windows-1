@@ -7,6 +7,7 @@
 #include "catch_wrapper.hpp"
 #include "ebpf_async.h"
 #include "ebpf_core.h"
+#include "ebpf_epoch.h"
 #include "ebpf_maps.h"
 #include "ebpf_native_structs.h"
 #include "ebpf_object.h"
@@ -328,6 +329,79 @@ MAP_TEST(BPF_MAP_TYPE_PERCPU_HASH);
 MAP_TEST(BPF_MAP_TYPE_PERCPU_ARRAY);
 MAP_TEST(BPF_MAP_TYPE_LRU_HASH);
 MAP_TEST(BPF_MAP_TYPE_LRU_PERCPU_HASH);
+
+TEST_CASE("lru_hash_map_memory_manager_block_recycling", "[execution_context]")
+{
+    _ebpf_core_initializer core;
+    core.initialize();
+
+    // Choose max_entries large enough that block_count = 2 * max_entries exercises per-CPU mode.
+    uint32_t max_entries = std::max<uint32_t>(32, ebpf_get_cpu_count() * 8);
+    ebpf_map_definition_in_memory_t map_definition{
+        BPF_MAP_TYPE_LRU_HASH, sizeof(uint32_t), sizeof(uint64_t), max_entries, 0, LIBBPF_PIN_NONE, 0};
+    map_ptr map;
+    {
+        ebpf_map_t* local_map = nullptr;
+        cxplat_utf8_string_t map_name = {0};
+        REQUIRE(ebpf_map_create(&map_name, &map_definition, ebpf_handle_invalid, &local_map) == EBPF_SUCCESS);
+        map.reset(local_map);
+    }
+
+    // Multiple rounds across epoch synchronizations so blocks freed in round N are
+    // recycled by the memory manager in round N+1 (verifies supplemental LRU metadata zeroing).
+    for (uint32_t round = 0; round < 4; round++) {
+        for (uint32_t key = 0; key < max_entries; key++) {
+            uint64_t value = ((uint64_t)round << 32) | key;
+            REQUIRE(
+                ebpf_map_update_entry(
+                    map.get(),
+                    sizeof(key),
+                    reinterpret_cast<const uint8_t*>(&key),
+                    sizeof(value),
+                    reinterpret_cast<const uint8_t*>(&value),
+                    EBPF_ANY,
+                    0) == EBPF_SUCCESS);
+        }
+
+        // Update all keys in place (allocates new value while old value is epoch-deferred).
+        for (uint32_t key = 0; key < max_entries; key++) {
+            uint64_t value = ((uint64_t)(round + 100) << 32) | key;
+            REQUIRE(
+                ebpf_map_update_entry(
+                    map.get(),
+                    sizeof(key),
+                    reinterpret_cast<const uint8_t*>(&key),
+                    sizeof(value),
+                    reinterpret_cast<const uint8_t*>(&value),
+                    EBPF_EXIST,
+                    0) == EBPF_SUCCESS);
+        }
+
+        // Verify values and delete all entries.
+        for (uint32_t key = 0; key < max_entries; key++) {
+            uint64_t found_value = 0;
+            uint64_t expected_value = ((uint64_t)(round + 100) << 32) | key;
+            REQUIRE(
+                ebpf_map_find_entry(
+                    map.get(),
+                    sizeof(key),
+                    reinterpret_cast<const uint8_t*>(&key),
+                    sizeof(found_value),
+                    reinterpret_cast<uint8_t*>(&found_value),
+                    0) == EBPF_SUCCESS);
+            REQUIRE(found_value == expected_value);
+            REQUIRE(
+                ebpf_map_delete_entry(map.get(), sizeof(key), reinterpret_cast<const uint8_t*>(&key), 0) ==
+                EBPF_SUCCESS);
+        }
+
+        ebpf_epoch_synchronize();
+    }
+
+    // Release map and drain deferred memory manager teardown work item.
+    map.reset();
+    ebpf_epoch_synchronize();
+}
 
 TEST_CASE("map_no_max_entries_flag", "[execution_context]")
 {
